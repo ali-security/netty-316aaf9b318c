@@ -20,6 +20,9 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
@@ -429,6 +432,55 @@ public abstract class ZlibTest {
         assertEquals(maxAllocation, alloc.getMaxAllocation());
         assertTrue(decoder.isClosed());
         assertFalse(chDecoder.finish());
+    }
+
+    @Test
+    public void testHighlyCompressedDataIsForwardedInBoundedChunks() throws Exception {
+        testHighlyCompressedDataIsForwardedInBoundedChunks(ZlibWrapper.ZLIB);
+        testHighlyCompressedDataIsForwardedInBoundedChunks(ZlibWrapper.GZIP);
+    }
+
+    private void testHighlyCompressedDataIsForwardedInBoundedChunks(ZlibWrapper wrapper) throws Exception {
+        // 64 MiB of zeros deflate to a few dozen KiB. Without a maxAllocation the decoder must hand the inflated
+        // data downstream piece by piece instead of holding all of it in memory at once.
+        final int chunkSize = 1024 * 1024;
+        final int numberOfChunks = 64;
+        final int memoryLimit = chunkSize * 16;
+        byte[] compressed = compressZeros(wrapper, chunkSize, numberOfChunks);
+
+        final UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
+        final long[] totalAndPeak = new long[2];
+        EmbeddedChannel chDecoder = new EmbeddedChannel(createDecoder(wrapper, 0), new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                ByteBuf buf = (ByteBuf) msg;
+                try {
+                    totalAndPeak[0] += buf.readableBytes();
+                    totalAndPeak[1] = Math.max(totalAndPeak[1], allocator.metric().usedHeapMemory());
+                } finally {
+                    buf.release();
+                }
+            }
+        });
+        chDecoder.config().setAllocator(allocator);
+        try {
+            chDecoder.writeInbound(Unpooled.wrappedBuffer(compressed));
+            assertEquals((long) chunkSize * numberOfChunks, totalAndPeak[0]);
+            assertTrue(totalAndPeak[1] < memoryLimit, wrapper + " peak heap memory: " + totalAndPeak[1]);
+        } finally {
+            chDecoder.finishAndReleaseAll();
+        }
+    }
+
+    private static byte[] compressZeros(ZlibWrapper wrapper, int chunkSize, int numberOfChunks) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        OutputStream stream = wrapper == ZlibWrapper.GZIP ? new GZIPOutputStream(out) : new DeflaterOutputStream(out);
+        byte[] chunk = new byte[chunkSize];
+        for (int i = 0; i < numberOfChunks; i++) {
+            stream.write(chunk);
+        }
+        stream.close();
+        return out.toByteArray();
     }
 
     private static byte[] gzip(byte[] bytes) throws IOException {
